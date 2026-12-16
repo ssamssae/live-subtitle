@@ -10,7 +10,7 @@ namespace LiveSubtitle;
 internal sealed class QwenTranslator : IDisposable
 {
     readonly LLamaWeights _weights;
-    readonly ModelParams _params;
+    readonly StatelessExecutor _executor;
     readonly InferenceParams _infer;
     readonly object _gate = new();
     bool _disposed;
@@ -18,11 +18,14 @@ internal sealed class QwenTranslator : IDisposable
     QwenTranslator(LLamaWeights weights, ModelParams parameters)
     {
         _weights = weights;
-        _params = parameters;
+        // InteractiveExecutor always prepends BOS. This file's BOS token is also an end token,
+        // so that prefix ends the turn before any Korean is written.
+        _executor = new StatelessExecutor(weights, parameters);
         _infer = new InferenceParams
         {
             MaxTokens = 64,
             AntiPrompts = new List<string> { "<|im_end|>" },
+            DecodeSpecialTokens = true,
             SamplingPipeline = new DefaultSamplingPipeline
             {
                 Temperature = 0,
@@ -54,25 +57,22 @@ internal sealed class QwenTranslator : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            var line = Generate(sentence, stricter: false, ct);
-            if (line != null && HasBlockedScript(line))
+            var cleaned = Generate(sentence, stricter: false, ct);
+            if (cleaned != null && HasBlockedScript(cleaned))
             {
                 Log.Write("translate_retry_script");
-                var again = Generate(sentence, stricter: true, ct);
-                line = again ?? line;
+                cleaned = Generate(sentence, stricter: true, ct) ?? cleaned;
             }
-            if (line != null && HasBlockedScript(line))
-                line = Accept(StripBlocked(line));
-            return line;
+            if (cleaned != null && HasBlockedScript(cleaned))
+                cleaned = StripBlocked(cleaned);
+            return cleaned == null ? null : Accept(cleaned);
         }
     }
 
     string? Generate(string sentence, bool stricter, CancellationToken ct)
     {
-        using var context = _weights.CreateContext(_params);
-        var executor = new InteractiveExecutor(context);
         var acc = new StringBuilder();
-        var enumerator = executor.InferAsync(Prompt(sentence, stricter), _infer, ct).GetAsyncEnumerator(ct);
+        var enumerator = _executor.InferAsync(Prompt(sentence, stricter), _infer, ct).GetAsyncEnumerator(ct);
         try
         {
             while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
@@ -86,7 +86,27 @@ internal sealed class QwenTranslator : IDisposable
         {
             enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
-        return Accept(Clean(acc.ToString()));
+        var raw = acc.ToString();
+        var cleaned = Clean(raw);
+        if (Accept(cleaned) == null)
+            Log.Write("translate_drop " + DropSummary(raw));
+        return cleaned.Length == 0 ? null : cleaned;
+    }
+
+    static string DropSummary(string raw)
+    {
+        var hangul = 0;
+        var hanja = 0;
+        var cyr = 0;
+        foreach (var c in raw)
+        {
+            if (c is >= '\uAC00' and <= '\uD7A3') hangul++;
+            else if (c is >= '\u0400' and <= '\u04FF') cyr++;
+            else if (IsBlocked(c)) hanja++;
+        }
+        var preview = raw.Replace('\r', ' ').Replace('\n', ' ');
+        if (preview.Length > 80) preview = preview[..80];
+        return string.Create(CultureInfo.InvariantCulture, $"len={raw.Length} h={hangul} z={hanja} cyr={cyr} preview={preview}");
     }
 
     public static int Bench(string modelPath)
@@ -144,14 +164,14 @@ internal sealed class QwenTranslator : IDisposable
             "Good morning.\n" +
             "<|im_end|>\n" +
             "<|im_start|>assistant\n" +
-            "<think></think>\n" +
+            "<think>\n\n</think>\n\n" +
             "좋은 아침이에요.\n" +
             "<|im_end|>\n" +
             "<|im_start|>user\n" +
             sentence + "\n" +
             "<|im_end|>\n" +
             "<|im_start|>assistant\n" +
-            "<think></think>\n";
+            "<think>\n\n</think>\n\n";
     }
 
     static string Clean(string raw)

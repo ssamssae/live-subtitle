@@ -48,7 +48,7 @@ Models are not stored in this repository. On first launch the app downloads them
 - SHA-256: `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`
 - Copyright: Alibaba Cloud, Qwen team
 - Apache-2.0 allows commercial use and has no country exclusion, so use in Korea is allowed.
-- Thinking is turned off by starting the assistant turn with an empty `<think></think>` block. If a line still contains Hanja or Cyrillic, the app translates that line once more and then drops those characters.
+- Thinking is turned off by starting the assistant turn with an empty think block (`<think>`, a blank line, `</think>`). A block with no blank line does not stop this model. If a line still contains Hanja or Cyrillic, the app translates that line once more and then drops those characters.
 
 ## This application
 

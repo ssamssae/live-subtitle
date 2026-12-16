@@ -52,10 +52,15 @@ internal static class ModelStore
 
     public static string DirectoryPath()
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LiveSubtitle",
-            "models");
+        // The known-folder path ignores LOCALAPPDATA, so a first-run test can point here
+        // without touching models that are already installed.
+        var overrideDir = Environment.GetEnvironmentVariable("LIVESUB_MODEL_DIR");
+        var dir = string.IsNullOrWhiteSpace(overrideDir)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "LiveSubtitle",
+                "models")
+            : overrideDir;
         Directory.CreateDirectory(dir);
         return dir;
     }

@@ -1,0 +1,205 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using LLama;
+using LLama.Common;
+using LLama.Sampling;
+
+namespace LiveSubtitle;
+
+internal sealed class QwenTranslator : IDisposable
+{
+    readonly LLamaWeights _weights;
+    readonly ModelParams _params;
+    readonly InferenceParams _infer;
+    readonly object _gate = new();
+    bool _disposed;
+
+    QwenTranslator(LLamaWeights weights, ModelParams parameters)
+    {
+        _weights = weights;
+        _params = parameters;
+        _infer = new InferenceParams
+        {
+            MaxTokens = 64,
+            AntiPrompts = new List<string> { "<|im_end|>" },
+            SamplingPipeline = new DefaultSamplingPipeline
+            {
+                Temperature = 0,
+                TopK = 1,
+                Seed = 1,
+                RepeatPenalty = 1.15f,
+                PenaltyCount = 64,
+            },
+        };
+    }
+
+    public static QwenTranslator Load(string path)
+    {
+        var parameters = new ModelParams(path)
+        {
+            ContextSize = 1024,
+            GpuLayerCount = 0,
+            Threads = Math.Clamp(Environment.ProcessorCount / 2, 2, 8),
+        };
+        var weights = LLamaWeights.LoadFromFile(parameters);
+        return new QwenTranslator(weights, parameters);
+    }
+
+    public string? Translate(string english, CancellationToken ct)
+    {
+        var sentence = english.Trim();
+        if (sentence.Length == 0) return null;
+        if (sentence.Length > 600) sentence = sentence[^600..];
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            using var context = _weights.CreateContext(_params);
+            var executor = new InteractiveExecutor(context);
+            var acc = new StringBuilder();
+            var enumerator = executor.InferAsync(Prompt(sentence), _infer, ct).GetAsyncEnumerator(ct);
+            try
+            {
+                while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    acc.Append(enumerator.Current);
+                    if (acc.Length > 800) break;
+                }
+            }
+            finally
+            {
+                enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            var line = Accept(Clean(acc.ToString()));
+            return line;
+        }
+    }
+
+    public static int Bench(string modelPath)
+    {
+        var clock = Stopwatch.StartNew();
+        using var translator = Load(modelPath);
+        var loadS = clock.Elapsed.TotalSeconds;
+        Log.Write("bench_model=" + Path.GetFileName(modelPath));
+        Log.Write(string.Create(CultureInfo.InvariantCulture, $"load_s={loadS:0.000}"));
+        var times = new List<double>();
+        var empty = 0;
+        for (int i = 0; i < Sentences.Length; i++)
+        {
+            var sentence = Sentences[i];
+            var one = Stopwatch.StartNew();
+            string? ko;
+            try { ko = translator.Translate(sentence, CancellationToken.None); }
+            catch (Exception ex)
+            {
+                ko = null;
+                Log.Write("bench_error=" + ex.GetType().Name);
+            }
+            one.Stop();
+            if (string.IsNullOrWhiteSpace(ko)) empty++;
+            times.Add(one.Elapsed.TotalSeconds);
+            Log.Write(string.Create(CultureInfo.InvariantCulture, $"{i + 1}\t{one.Elapsed.TotalSeconds:0.000}\t{sentence}\t{ko}"));
+        }
+        times.Sort();
+        double median = times.Count == 0 ? 0 : times.Count % 2 == 1
+            ? times[times.Count / 2]
+            : 0.5 * (times[times.Count / 2 - 1] + times[times.Count / 2]);
+        double max = times.Count == 0 ? 0 : times[^1];
+        Log.Write(string.Create(CultureInfo.InvariantCulture, $"median_s={median:0.000} max_s={max:0.000} empty={empty}"));
+        return empty == Sentences.Length ? 1 : 0;
+    }
+
+    static string Prompt(string sentence) =>
+        "<|im_start|>system\n" +
+        "You translate English into Korean. Reply with one Korean sentence only. Use Hangul. Do not repeat words.\n" +
+        "<|im_end|>\n" +
+        "<|im_start|>user\n" +
+        "Good morning.\n" +
+        "<|im_end|>\n" +
+        "<|im_start|>assistant\n" +
+        "좋은 아침이에요.\n" +
+        "<|im_end|>\n" +
+        "<|im_start|>user\n" +
+        sentence + "\n" +
+        "<|im_end|>\n" +
+        "<|im_start|>assistant\n";
+
+    static string Clean(string raw)
+    {
+        var text = raw.Replace("<|im_end|>", "", StringComparison.Ordinal).Trim();
+        foreach (var line in text.Split('\r', '\n'))
+        {
+            var t = line.Trim().Trim('"', '“', '”');
+            if (t.StartsWith("Korean:", StringComparison.OrdinalIgnoreCase))
+                t = t["Korean:".Length..].Trim();
+            if (t.StartsWith("번역:", StringComparison.Ordinal))
+                t = t["번역:".Length..].Trim();
+            if (t.Length > 0) return Collapse(t);
+        }
+        return "";
+    }
+
+    static string? Accept(string line)
+    {
+        if (line.Length == 0) return null;
+        var hangul = 0;
+        foreach (var c in line)
+            if (c is >= '\uAC00' and <= '\uD7A3') hangul++;
+        return hangul >= 2 ? line : null;
+    }
+
+    static string Collapse(string line)
+    {
+        var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(parts.Length);
+        string? prev = null;
+        var run = 0;
+        foreach (var part in parts)
+        {
+            if (part == prev)
+            {
+                run++;
+                if (run >= 2) continue;
+            }
+            else
+            {
+                prev = part;
+                run = 0;
+            }
+            kept.Add(part);
+        }
+        return string.Join(' ', kept);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _weights.Dispose();
+    }
+
+    internal static readonly string[] Sentences =
+    [
+        "Ask not what your country can do for you.",
+        "The meeting starts at nine.",
+        "Please turn on the subtitles.",
+        "I will be there in five minutes.",
+        "Can you hear me now?",
+        "This lecture is about the history of science.",
+        "Let us take a short break.",
+        "The weather is cold today.",
+        "She sent the report yesterday.",
+        "We need to finish this before Friday.",
+        "Please open the window.",
+        "I do not understand the question.",
+        "The train leaves at seven thirty.",
+        "Thank you for your help.",
+        "He is reading a book about space.",
+        "Please speak a little more slowly.",
+        "The price is twenty dollars.",
+        "We agreed on the plan.",
+        "Children are playing in the park.",
+        "See you tomorrow morning.",
+    ];
+}

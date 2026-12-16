@@ -29,6 +29,31 @@ scripts/selftest.sh   # macOS say 로 영어 문장을 만들어 앱에 흘려 �
 
 라이선스: MIT · Kang Daejong
 
+## 윈도
+
+윈도 PC 에서 나오는 영어 소리(유튜브·회의·강의)나 마이크 소리를 **이 PC 안에서만** 받아 적고, 한국어로 바꿔 화면 위 반투명 창에 자막으로 띄워요.
+받아쓰기는 whisper.cpp, 번역은 이 PC 안에서 도는 영→한 모델을 써요.
+
+### 개인정보
+- 소리와 자막을 파일로 남기지 않아요. 메모리에서만 처리해요.
+- 모델을 처음 받을 때 말고는 네트워크를 쓰지 않아요. 클라우드·유료 API 를 부르지 않아요.
+
+### 필요한 것
+- **윈도 10 64비트 이상**.
+- 관리자 권한으로 설치하지 않아요. zip 을 풀어 `LiveSubtitle.exe` 를 실행해요.
+- 처음 켤 때 음성 인식 모델(약 150MB)과 번역 모델(약 500MB, Qwen2.5 0.5B Instruct)을 공식 주소에서 받아요. 크기와 진행이 화면에 보여요. 끊기면 ▶ 로 이어서 받아요.
+
+### 빌드
+윈도에서 .NET 8 SDK 로 `windows/build.ps1` 를 실행해요. 결과는 `windows/dist/LiveSubtitle-win-x64.zip` 이에요. 모델은 zip 에 들어 있지 않아요.
+
+### 쓰는 법
+- 최근 5문장을 영어(작게)·한국어(크게) 두 줄씩 쌓아요. 말하는 중인 문장은 잠시 보였다가, 말이 끝나면 확정돼요.
+- 아래 줄: ▶/■ 시작·멈춤, 「PC 소리」/「마이크」, 가-/가+ 글자 크기. 창은 끌어서 옮겨요. 늘 위에 떠요.
+- 시스템 언어가 한국어가 아니면 화면 글이 영어예요.
+
+### 시험
+`LiveSubtitle.exe --debug --test-file <영어 wav>` 는 파일을 실제 속도로 흘려 넣고, 영어 원문·한국어 자막·지연을 로그로 보여 줘요. 이 모드에서는 창을 띄우지 않아요.
+
 ---
 
 # live-subtitle (English)
@@ -60,3 +85,28 @@ scripts/selftest.sh   # makes English speech with macOS `say`, feeds it to the a
 With a minimum OS of 26, SwiftPM records SDK 26.0 in the binary and the Translation service then reports installed language packs as notInstalled. So the minimum OS is 27.
 
 License: MIT · Kang Daejong
+
+## Windows
+
+A Windows app that transcribes English audio from the PC (YouTube, meetings, lectures) or the microphone **on this PC only**, translates it into Korean, and shows it in a translucent window on top of the screen.
+Transcription uses whisper.cpp. Translation uses an on-device English-to-Korean model.
+
+### Privacy
+- Audio and subtitles are never written to files. They stay in memory.
+- After the first model download, the app does not use the network. It does not call a cloud or paid API.
+
+### Requirements
+- **64-bit Windows 10 or later**.
+- No administrator install. Unzip and run `LiveSubtitle.exe`.
+- On first launch the app downloads a speech model (about 150MB) and a translation model (about 500MB, Qwen2.5 0.5B Instruct) from their official addresses. Size and progress are shown. If the download stops, press ▶ to resume it.
+
+### Build
+On Windows, with the .NET 8 SDK, run `windows/build.ps1`. The zip is `windows/dist/LiveSubtitle-win-x64.zip`. Models are not inside the zip.
+
+### Usage
+- The window keeps the last 5 sentences as English (small) and Korean (large). The sentence being spoken is provisional, then final when the speech ends.
+- Bottom bar: ▶/■ start/stop, PC audio / microphone, 가-/가+ or A-/A+ for text size. Drag the window to move it. It stays on top.
+- If Windows is not set to Korean, the on-screen text is English.
+
+### Test
+`LiveSubtitle.exe --debug --test-file <english.wav>` plays the file at real speed and logs the English line, the Korean line, and the delay. It does not show the window.

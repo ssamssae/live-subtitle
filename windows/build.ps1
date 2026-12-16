@@ -9,6 +9,9 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 & dotnet publish $proj -c Release -r win-x64 --self-contained true -o $stage -p:DebugType=none -p:DebugSymbols=false
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+foreach ($doc in "..\LICENSE", "..\THIRD_PARTY_NOTICES.md", "THIRD-PARTY-LICENSES.txt") {
+    Copy-Item (Join-Path $root $doc) $stage
+}
 $zip = Join-Path $dist "LiveSubtitle-win-x64.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal

@@ -149,13 +149,21 @@ internal sealed class WasapiSource : IAudioSource
     Action<float[], double>? _onSamples;
     Stopwatch? _clock;
     Thread? _pad;
+    MMDevice? _device;
+    double _gainAt = -1;
+    float _gain = 1f;
 
     public WasapiSource(bool loopback) => _loopback = loopback;
 
     public void Start(Action<float[], double> onSamples, Action? onEnded)
     {
         _onSamples = onSamples;
-        _capture = _loopback ? new WasapiLoopbackCapture() : new WasapiCapture();
+        if (_loopback)
+        {
+            _device = WasapiLoopbackCapture.GetDefaultLoopbackCaptureDevice();
+            _capture = new WasapiLoopbackCapture(_device);
+        }
+        else _capture = new WasapiCapture();
         var fmt = _capture.WaveFormat;
         if (fmt.SampleRate < 8000 || fmt.Channels < 1)
             throw new InvalidOperationException("format");
@@ -185,8 +193,36 @@ internal sealed class WasapiSource : IAudioSource
         _resample.Process(CollectionsMarshalSpan(_mono), output);
         if (output.Count == 0) return;
         var samples = output.ToArray();
+        if (_loopback) UndoVolume(samples);
         double wall = _clock?.Elapsed.TotalSeconds ?? samples.Length / 16000.0;
         EmitWall(samples, wall);
+    }
+
+    // Without a hardware volume control, loopback arrives already scaled by the Windows volume,
+    // so a low volume would drop speech under the gate. Undo that scale.
+    void UndoVolume(float[] samples)
+    {
+        double now = _clock?.Elapsed.TotalSeconds ?? 0;
+        if (_gainAt < 0 || now - _gainAt > 0.25)
+        {
+            _gainAt = now;
+            _gain = VolumeGain();
+        }
+        if (_gain <= 1.001f) return;
+        for (int i = 0; i < samples.Length; i++)
+            samples[i] = Math.Clamp(samples[i] * _gain, -1f, 1f);
+    }
+
+    float VolumeGain()
+    {
+        try
+        {
+            var volume = _device?.AudioEndpointVolume;
+            if (volume == null || volume.HardwareSupport.HasFlag(EEndpointHardwareSupport.Volume)) return 1f;
+            double db = Math.Clamp(volume.MasterVolumeLevel, -60f, 0f);
+            return (float)Math.Pow(10, -db / 20);
+        }
+        catch { return 1f; /* the device went away */ }
     }
 
     // Keep sample time on the capture clock. Silence covers gaps where loopback sends nothing.
@@ -260,6 +296,8 @@ internal sealed class WasapiSource : IAudioSource
         if (capture == null) return;
         try { capture.StopRecording(); } catch { /* already stopped */ }
         try { capture.Dispose(); } catch { /* ignore */ }
+        try { _device?.Dispose(); } catch { /* ignore */ }
+        _device = null;
     }
 }
 

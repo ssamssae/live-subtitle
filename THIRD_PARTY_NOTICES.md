@@ -50,6 +50,14 @@ Models are not stored in this repository. On first launch the app downloads them
 - Apache-2.0 allows commercial use and has no country exclusion, so use in Korea is allowed.
 - Thinking is turned off by starting the assistant turn with an empty think block (`<think>`, a blank line, `</think>`). A block with no blank line does not stop this model. If a line still contains Hanja or Cyrillic, the app translates that line once more and then drops those characters.
 
+## .NET 8 and helper packages
+
+- Purpose: the runtime and WPF that ship inside the self-contained zip, plus CommunityToolkit.HighPerformance, System.Linq.Async and System.Interactive.Async used by LLamaSharp
+- License: MIT
+- Source: https://github.com/dotnet/runtime , https://github.com/dotnet/wpf , https://github.com/CommunityToolkit/dotnet , https://github.com/dotnet/reactive
+
+The full license texts are in `windows/THIRD-PARTY-LICENSES.txt`, which is also inside the zip.
+
 ## This application
 
 - License: MIT

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -137,12 +138,15 @@ internal static class PcmConvert
 internal sealed class WasapiSource : IAudioSource
 {
     readonly bool _loopback;
+    readonly object _clockGate = new();
     WasapiCapture? _capture;
     LinearResampler? _resample;
     readonly List<float> _mono = new();
     long _emitted;
     bool _stop;
     Action<float[], double>? _onSamples;
+    Stopwatch? _clock;
+    Thread? _pad;
 
     public WasapiSource(bool loopback) => _loopback = loopback;
 
@@ -154,8 +158,19 @@ internal sealed class WasapiSource : IAudioSource
         if (fmt.SampleRate < 8000 || fmt.Channels < 1)
             throw new InvalidOperationException("format");
         _resample = new LinearResampler(fmt.SampleRate, 16000);
+        _clock = Stopwatch.StartNew();
         _capture.DataAvailable += (_, e) => OnData(fmt, e.Buffer, e.BytesRecorded);
         _capture.StartRecording();
+        // Loopback raises DataAvailable only while something is playing.
+        if (_loopback)
+        {
+            _pad = new Thread(PadSilence)
+            {
+                IsBackground = true,
+                Name = "livesubtitle-pad",
+            };
+            _pad.Start();
+        }
     }
 
     void OnData(WaveFormat fmt, byte[] buffer, int count)
@@ -167,9 +182,65 @@ internal sealed class WasapiSource : IAudioSource
         var output = new List<float>(_mono.Count / 2 + 4);
         _resample.Process(CollectionsMarshalSpan(_mono), output);
         if (output.Count == 0) return;
-        double start = _emitted / 16000.0;
-        _emitted += output.Count;
-        _onSamples(output.ToArray(), start);
+        var samples = output.ToArray();
+        double wall = _clock?.Elapsed.TotalSeconds ?? samples.Length / 16000.0;
+        EmitWall(samples, wall);
+    }
+
+    // Keep sample time on the capture clock. Silence covers gaps where loopback sends nothing.
+    void EmitWall(float[] samples, double wallNow)
+    {
+        float[]? gap = null;
+        double gapStart = 0;
+        double start;
+        Action<float[], double>? cb;
+        lock (_clockGate)
+        {
+            if (_stop || _onSamples == null || samples.Length == 0) return;
+            cb = _onSamples;
+            double emittedEnd = _emitted / 16000.0;
+            double chunkStart = wallNow - samples.Length / 16000.0;
+            if (chunkStart > emittedEnd + 0.02)
+            {
+                int n = (int)Math.Min((chunkStart - emittedEnd) * 16000.0, 16000);
+                if (n > 0)
+                {
+                    gap = new float[n];
+                    gapStart = emittedEnd;
+                    _emitted += n;
+                }
+            }
+            start = _emitted / 16000.0;
+            _emitted += samples.Length;
+        }
+        if (gap != null) cb(gap, gapStart);
+        cb(samples, start);
+    }
+
+    void PadSilence()
+    {
+        while (!_stop)
+        {
+            Thread.Sleep(30);
+            float[]? gap = null;
+            double start = 0;
+            Action<float[], double>? cb = null;
+            lock (_clockGate)
+            {
+                if (_stop || _clock == null || _onSamples == null) return;
+                long due = (long)(_clock.Elapsed.TotalSeconds * 16000.0) - 480;
+                long missing = due - _emitted;
+                if (missing >= 800)
+                {
+                    int n = (int)Math.Min(missing, 1600);
+                    gap = new float[n];
+                    start = _emitted / 16000.0;
+                    _emitted += n;
+                    cb = _onSamples;
+                }
+            }
+            if (gap != null && cb != null) cb(gap, start);
+        }
     }
 
     static ReadOnlySpan<float> CollectionsMarshalSpan(List<float> list) => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list);
@@ -179,8 +250,11 @@ internal sealed class WasapiSource : IAudioSource
     public void Dispose()
     {
         _stop = true;
+        try { _pad?.Join(800); } catch { /* already stopped */ }
+        _pad = null;
         var capture = _capture;
         _capture = null;
+        lock (_clockGate) { _onSamples = null; }
         if (capture == null) return;
         try { capture.StopRecording(); } catch { /* already stopped */ }
         try { capture.Dispose(); } catch { /* ignore */ }

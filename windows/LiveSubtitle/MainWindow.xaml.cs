@@ -77,10 +77,62 @@ public partial class MainWindow : Window
 
     UIElement Pair(string en, string ko, double brightness, bool live)
     {
+        double width = Lines.ActualWidth;
+        if (width < 80) width = Math.Max(320, ActualWidth - 40);
+        double dpi = 1;
+        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { /* before layout */ }
         var box = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-        box.Children.Add(Line(en.Length == 0 ? " " : en, _engine.FontSize * 0.55, false, brightness, live: false));
-        box.Children.Add(Line(ko, _engine.FontSize, true, brightness, live));
+        box.Children.Add(Line(Fit(en.Length == 0 ? " " : en, width, _engine.FontSize * 0.55, false, dpi), _engine.FontSize * 0.55, false, brightness, live: false));
+        box.Children.Add(Line(Fit(ko, width, _engine.FontSize, true, dpi), _engine.FontSize, true, brightness, live));
         return box;
+    }
+
+    static string Fit(string text, double width, double size, bool bold, double dpi)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        double font = Math.Max(12, size);
+        double line = font * 1.65;
+        double limit = line * 2;
+        if (TextHeight(text, width, font, bold, dpi, line) <= limit + 0.5) return text;
+        int lo = 1;
+        int hi = text.Length;
+        int best = text.Length;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) / 2;
+            var candidate = "…" + text[mid..];
+            if (TextHeight(candidate, width, font, bold, dpi, line) <= limit + 0.5)
+            {
+                best = mid;
+                hi = mid - 1;
+            }
+            else lo = mid + 1;
+        }
+        if (best >= text.Length) return text;
+        return "…" + text[best..];
+    }
+
+    static double TextHeight(string text, double width, double font, bool bold, double dpi, double line)
+    {
+        var typeface = new Typeface(
+            new FontFamily("Malgun Gothic, Segoe UI"),
+            FontStyles.Normal,
+            bold ? FontWeights.Bold : FontWeights.Normal,
+            FontStretches.Normal);
+        var formatted = new FormattedText(
+            text,
+            CultureInfo.CurrentUICulture,
+            FlowDirection.LeftToRight,
+            typeface,
+            font,
+            Brushes.Black,
+            dpi)
+        {
+            MaxTextWidth = Math.Max(40, width),
+            LineHeight = line,
+            Trimming = TextTrimming.None,
+        };
+        return formatted.Height;
     }
 
     static TextBlock Line(string text, double size, bool bold, double brightness, bool live)
@@ -89,15 +141,19 @@ public partial class MainWindow : Window
         var color = live
             ? Color.FromArgb(255, 255, 242, 191)
             : Color.FromArgb(alpha, 255, 255, 255);
+        double font = Math.Max(12, size);
+        double line = font * 1.65;
         var block = new TextBlock
         {
             Text = text,
-            FontSize = Math.Max(12, size),
+            FontSize = font,
             FontWeight = bold ? FontWeights.Bold : FontWeights.Normal,
             Foreground = new SolidColorBrush(color),
             TextWrapping = TextWrapping.Wrap,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            MaxHeight = Math.Max(28, size * 2.6),
+            TextTrimming = TextTrimming.None,
+            LineHeight = line,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            MaxHeight = line * 2,
             Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 3, ShadowDepth = 0, Opacity = 0.75 },
         };
         return block;
@@ -118,11 +174,25 @@ public partial class MainWindow : Window
         Top = area.Bottom - Height - 48;
     }
 
+    bool LooksLikeTwoLines(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        double width = Lines.ActualWidth;
+        if (width < 80) width = Math.Max(320, ActualWidth - 40);
+        double dpi = 1;
+        try { dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip; } catch { /* before layout */ }
+        double font = Math.Max(12, _engine.FontSize);
+        double line = font * 1.65;
+        return TextHeight(text, width, font, bold: true, dpi, line) > line + 1;
+    }
+
     void MaybeSnapshot()
     {
         if (_snapped) return;
         var path = Environment.GetEnvironmentVariable("LIVESUB_SNAPSHOT");
         if (string.IsNullOrWhiteSpace(path) || _engine.Lines.Count == 0) return;
+        var korean = _engine.Lines[^1].Ko;
+        if (!LooksLikeTwoLines(korean)) return;
         try
         {
             UpdateLayout();

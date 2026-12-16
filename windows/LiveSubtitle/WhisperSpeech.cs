@@ -33,7 +33,6 @@ internal sealed class WhisperSpeech : IDisposable
             .WithSingleSegment()
             .WithProbabilities()
             .WithNoSpeechThreshold(0.6f)
-            .WithSuppressRegex(@"\[.*?\]")
             .Build();
 
         var parts = new List<string>();

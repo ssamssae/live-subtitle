@@ -41,7 +41,7 @@ scripts/selftest.sh   # macOS say 로 영어 문장을 만들어 앱에 흘려 �
 ### 필요한 것
 - **윈도 10 64비트 이상**.
 - 관리자 권한으로 설치하지 않아요. zip 을 풀어 `LiveSubtitle.exe` 를 실행해요.
-- 처음 켤 때 음성 인식 모델(약 150MB)과 번역 모델(약 500MB, Qwen2.5 0.5B Instruct)을 공식 주소에서 받아요. 크기와 진행이 화면에 보여요. 끊기면 ▶ 로 이어서 받아요.
+- 처음 켤 때 음성 인식 모델(약 148MB)과 번역 모델(약 2.5GB, Qwen3-4B)을 공식 주소에서 받아요. 크기와 진행이 화면에 보여요. 끊기면 ▶ 로 이어서 받아요.
 
 ### 빌드
 윈도에서 .NET 8 SDK 로 `windows/build.ps1` 를 실행해요. 결과는 `windows/dist/LiveSubtitle-win-x64.zip` 이에요. 모델은 zip 에 들어 있지 않아요.
@@ -98,7 +98,7 @@ Transcription uses whisper.cpp. Translation uses an on-device English-to-Korean 
 ### Requirements
 - **64-bit Windows 10 or later**.
 - No administrator install. Unzip and run `LiveSubtitle.exe`.
-- On first launch the app downloads a speech model (about 150MB) and a translation model (about 500MB, Qwen2.5 0.5B Instruct) from their official addresses. Size and progress are shown. If the download stops, press ▶ to resume it.
+- On first launch the app downloads a speech model (about 148MB) and a translation model (about 2.5GB, Qwen3-4B) from their official addresses. Size and progress are shown. If the download stops, press ▶ to resume it.
 
 ### Build
 On Windows, with the .NET 8 SDK, run `windows/build.ps1`. The zip is `windows/dist/LiveSubtitle-win-x64.zip`. Models are not inside the zip.

@@ -1,7 +1,7 @@
 # Third-party notices
 
 The Windows app in `windows/` uses the pieces below. The Mac app does not use them.
-Models are not stored in this repository. On first launch the app downloads them from the official addresses and checks SHA-256 before use.
+Models are not stored in this repository. On first launch the app downloads them from the official addresses and checks the byte size and SHA-256 before use.
 
 ## NAudio
 
@@ -22,6 +22,7 @@ Models are not stored in this repository. On first launch the app downloads them
 - Runtime source: https://github.com/ggerganov/whisper.cpp
 - Model source: https://huggingface.co/ggerganov/whisper.cpp
 - File: `ggml-base.en.bin`
+- Size: 147964211 bytes
 - SHA-256: `a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002`
 - The weights are the OpenAI Whisper base English model, published for whisper.cpp. Whisper is MIT.
 
@@ -37,15 +38,17 @@ Models are not stored in this repository. On first launch the app downloads them
 - License: MIT
 - Source: https://github.com/ggerganov/llama.cpp
 
-## Qwen2.5-0.5B-Instruct (Q4_K_M GGUF)
+## Qwen3-4B (Q4_K_M GGUF)
 
 - Purpose: on-device English-to-Korean translation
 - License: Apache-2.0
-- Source: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
-- File: `qwen2.5-0.5b-instruct-q4_k_m.gguf`
-- SHA-256: `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`
+- Source: https://huggingface.co/Qwen/Qwen3-4B-GGUF
+- File: `Qwen3-4B-Q4_K_M.gguf`
+- Size: 2497280256 bytes
+- SHA-256: `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`
 - Copyright: Alibaba Cloud, Qwen team
 - Apache-2.0 allows commercial use and has no country exclusion, so use in Korea is allowed.
+- Thinking is turned off by starting the assistant turn with an empty `<think></think>` block. If a line still contains Hanja or Cyrillic, the app translates that line once more and then drops those characters.
 
 ## This application
 

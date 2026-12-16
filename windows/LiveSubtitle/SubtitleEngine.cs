@@ -112,8 +112,8 @@ internal sealed class SubtitleEngine : IDisposable
         try
         {
             SetStatus(UiText.Preparing);
-            whisper = WhisperSpeech.Load(ModelStore.EnsureAsync(ModelCatalog.Speech, Progress(ModelCatalog.Speech), ct).GetAwaiter().GetResult());
-            translator = QwenTranslator.Load(ModelStore.EnsureAsync(ModelCatalog.Translation, Progress(ModelCatalog.Translation), ct).GetAwaiter().GetResult());
+            whisper = LoadModel("speech", () => WhisperSpeech.Load(ModelStore.EnsureAsync(ModelCatalog.Speech, Progress(ModelCatalog.Speech), ct).GetAwaiter().GetResult()));
+            translator = LoadModel("translation", () => QwenTranslator.Load(ModelStore.EnsureAsync(ModelCatalog.Translation, Progress(ModelCatalog.Translation), ct).GetAwaiter().GetResult()));
             if (_test || _debug) Log.Write("mem_start " + Mem());
             audio = OpenSource(kind);
             var vad = new Vad();
@@ -127,6 +127,9 @@ internal sealed class SubtitleEngine : IDisposable
             {
                 _running = true;
                 _busy = false;
+                _lines = new List<CaptionLine>();
+                _liveEn = "";
+                _liveKo = "";
                 _status = kind == AudioSourceKind.Mic ? UiText.ListeningMic : UiText.ListeningPc;
                 Updated?.Invoke();
             });
@@ -139,22 +142,46 @@ internal sealed class SubtitleEngine : IDisposable
             var flushed = false;
             while (!ct.IsCancellationRequested)
             {
-                if (queue.Take(out var samples, out var start))
+                var pulled = false;
+                while (queue.Take(out var samples, out var start))
                 {
+                    pulled = true;
                     float rms = Rms(samples);
                     if (rms > 0.002f) lastSound = DateTime.UtcNow;
                     vad.Add(samples, start, jobs);
                 }
-                else if (Volatile.Read(ref ended) == 1 && !flushed)
+                if (Volatile.Read(ref ended) == 1 && !flushed)
                 {
                     vad.Flush(jobs);
                     flushed = true;
+                    pulled = true;
                 }
-                else if (flushed)
+
+                var hasFinal = false;
+                foreach (var job in jobs)
+                    if (job.Final) hasFinal = true;
+                if (hasFinal)
                 {
-                    break;
+                    var droppedLive = false;
+                    foreach (var job in jobs)
+                        if (!job.Final) droppedLive = true;
+                    if (droppedLive && (_test || _debug)) Log.Write("skip_live_for_final");
+                    foreach (var job in jobs)
+                    {
+                        if (!job.Final || ct.IsCancellationRequested) continue;
+                        Handle(job, whisper, translator, cache, clock, delays, ref finals, ref skipped, ref cache, ct);
+                    }
                 }
-                else
+                else if (jobs.Count > 0 && queue.Count == 0 && !flushed)
+                {
+                    var live = jobs[^1];
+                    Handle(live, whisper, translator, cache, clock, delays, ref finals, ref skipped, ref cache, ct);
+                }
+                jobs.Clear();
+
+                if (flushed && queue.Count == 0)
+                    break;
+                if (!pulled)
                 {
                     if (!_test && clock.Elapsed.TotalSeconds > 2)
                     {
@@ -172,16 +199,6 @@ internal sealed class SubtitleEngine : IDisposable
                     }
                     Thread.Sleep(15);
                 }
-
-                foreach (var job in jobs)
-                {
-                    if (ct.IsCancellationRequested) break;
-                    if (Handle(job, whisper, translator, cache, clock, delays, ref finals, ref skipped, ref cache, ct))
-                    {
-                        // handled
-                    }
-                }
-                jobs.Clear();
 
                 if (_test && clock.Elapsed - lastBeat > TimeSpan.FromSeconds(30))
                 {
@@ -209,9 +226,10 @@ internal sealed class SubtitleEngine : IDisposable
             failed = true;
             SetFail(FailKind.File);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             failed = true;
+            Log.Write("start_failed_type=" + ex.GetType().Name);
             SetFail(_testFile == null && kind == AudioSourceKind.Mic ? FailKind.Mic : _testFile != null ? FailKind.File : FailKind.Audio);
         }
         finally
@@ -250,11 +268,23 @@ internal sealed class SubtitleEngine : IDisposable
     bool Handle(SpeechJob job, WhisperSpeech whisper, QwenTranslator translator, LiveCache? incoming, Stopwatch clock, List<double> delays, ref int finals, ref int skipped, ref LiveCache? cache, CancellationToken ct)
     {
         cache = incoming;
+        if (job.Final && (_test || _debug))
+        {
+            double audioS = job.Audio.Length / 16000.0;
+            Log.Write(string.Create(CultureInfo.InvariantCulture, $"segment end_s={job.SpeechEnd:0.000} audio_s={audioS:0.000} rms={job.Rms:0.0000}"));
+        }
+        var started = clock.Elapsed.TotalSeconds;
+        var wait = started - job.SpeechEnd;
         Transcript transcript;
+        double transcribeS = 0;
         if (job.Final && cache != null && Math.Abs(cache.SpeechEnd - job.SpeechEnd) < 0.02 && cache.En.Length > 0)
             transcript = new Transcript(cache.En, cache.NoSpeech);
         else
+        {
+            var sw = Stopwatch.StartNew();
             transcript = whisper.Transcribe(job.Audio, ct);
+            transcribeS = sw.Elapsed.TotalSeconds;
+        }
 
         if (Junk(transcript, job))
         {
@@ -285,10 +315,15 @@ internal sealed class SubtitleEngine : IDisposable
         }
 
         string? korean = null;
+        double translateS = 0;
         if (cache != null && cache.En == transcript.Text && cache.KoIsFull && !string.IsNullOrWhiteSpace(cache.Ko))
             korean = cache.Ko;
         else
+        {
+            var sw = Stopwatch.StartNew();
             korean = SafeTranslate(translator, transcript.Text, ct);
+            translateS = sw.Elapsed.TotalSeconds;
+        }
         cache = null;
         if (string.IsNullOrWhiteSpace(korean))
         {
@@ -312,8 +347,20 @@ internal sealed class SubtitleEngine : IDisposable
             LineCommitted?.Invoke();
         });
         if (_test || _debug)
-            Log.Write(string.Create(CultureInfo.InvariantCulture, $"final delay_s={delay:0.000} en={en} | ko={koFinal}"));
+            Log.Write(string.Create(CultureInfo.InvariantCulture, $"final wait_s={wait:0.000} transcribe_s={transcribeS:0.000} translate_s={translateS:0.000} delay_s={delay:0.000} en={en} | ko={koFinal}"));
         return true;
+    }
+
+    static T LoadModel<T>(string name, Func<T> load)
+    {
+        try { return load(); }
+        catch (ModelException) { throw; }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Log.Write("model_open=" + name + " " + ex.GetType().Name);
+            throw new ModelException(ModelError.Open);
+        }
     }
 
     static string? SafeTranslate(QwenTranslator translator, string text, CancellationToken ct)
@@ -333,6 +380,7 @@ internal sealed class SubtitleEngine : IDisposable
         if (text.Length == 0) return true;
         if (transcript.NoSpeech >= 0.6f) return true;
         if (job.Rms < 0.0025f) return true;
+        if (BracketOnly(text)) return true;
         var n = text.ToLowerInvariant();
         string[] exact =
         [
@@ -347,6 +395,25 @@ internal sealed class SubtitleEngine : IDisposable
         double seconds = job.Audio.Length / 16000.0;
         if (seconds < 0.45 && n.Length < 8) return true;
         return false;
+    }
+
+    static bool BracketOnly(string text)
+    {
+        int i = 0;
+        var saw = false;
+        while (i < text.Length)
+        {
+            while (i < text.Length && char.IsWhiteSpace(text[i])) i++;
+            if (i >= text.Length) break;
+            char open = text[i];
+            char close = open == '[' ? ']' : open == '(' ? ')' : '\0';
+            if (close == '\0') return false;
+            int j = text.IndexOf(close, i + 1);
+            if (j <= i + 1) return false;
+            saw = true;
+            i = j + 1;
+        }
+        return saw;
     }
 
     IAudioSource OpenSource(AudioSourceKind kind)
@@ -495,6 +562,7 @@ internal sealed class SubtitleEngine : IDisposable
         double _lastVoicedEnd;
         double _lastLiveEmit = -999;
         float _noise = 0.0008f;
+        readonly Queue<float> _recent = new();
         SpeechJob? _pendingLive;
         readonly Queue<SpeechJob> _finals = new();
 
@@ -537,12 +605,14 @@ internal sealed class SubtitleEngine : IDisposable
         void FrameIn(int offset, double frameStart)
         {
             float rms = RmsAt(offset);
-            if (!_open) _noise = _noise * 0.96f + rms * 0.04f;
             float thresh = Math.Max(Floor, _noise * 3.2f);
             bool voice = rms >= thresh;
+            // Learn the floor from quiet frames only. Speech frames while closed were raising the gate.
+            if (!_open && !voice) _noise = _noise * 0.96f + rms * 0.04f;
             Append(offset, frameStart);
             if (!_open)
             {
+                _recent.Clear();
                 TrimPreroll();
                 if (voice) _voicedRun++; else _voicedRun = 0;
                 if (_voicedRun >= 4)
@@ -556,14 +626,49 @@ internal sealed class SubtitleEngine : IDisposable
                 return;
             }
             _frames++;
+            _recent.Enqueue(rms);
+            if (_recent.Count > 50) _recent.Dequeue();
             if (voice)
             {
                 _unvoicedRun = 0;
                 _lastVoicedEnd = frameStart + Frame / (double)Rate;
             }
             else _unvoicedRun++;
+            if (SteadyNoise())
+            {
+                float sum = 0;
+                foreach (var value in _recent) sum += value;
+                _noise = _recent.Count == 0 ? rms : sum / _recent.Count;
+                DiscardOpen();
+                return;
+            }
             if (_unvoicedRun >= 30 || _frames >= 18 * 50) Close();
             else MaybeLive();
+        }
+
+        bool SteadyNoise()
+        {
+            if (_recent.Count < 50) return false;
+            float min = float.MaxValue;
+            float max = 0;
+            foreach (var value in _recent)
+            {
+                if (value < min) min = value;
+                if (value > max) max = value;
+            }
+            if (min < 1e-8f) min = 1e-8f;
+            return max / min < 1.6f;
+        }
+
+        void DiscardOpen()
+        {
+            _open = false;
+            _voicedRun = 0;
+            _unvoicedRun = 0;
+            _frames = 0;
+            _pendingLive = null;
+            _seg.Clear();
+            _recent.Clear();
         }
 
         void Append(int offset, double frameStart)
@@ -599,6 +704,7 @@ internal sealed class SubtitleEngine : IDisposable
             _voicedRun = 0;
             _unvoicedRun = 0;
             _frames = 0;
+            _recent.Clear();
             double voiced = _lastVoicedEnd - _segStart;
             if (voiced >= 0.45 && _seg.Count > Frame)
             {

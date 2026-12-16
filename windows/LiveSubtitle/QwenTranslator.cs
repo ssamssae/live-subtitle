@@ -54,26 +54,39 @@ internal sealed class QwenTranslator : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            using var context = _weights.CreateContext(_params);
-            var executor = new InteractiveExecutor(context);
-            var acc = new StringBuilder();
-            var enumerator = executor.InferAsync(Prompt(sentence), _infer, ct).GetAsyncEnumerator(ct);
-            try
+            var line = Generate(sentence, stricter: false, ct);
+            if (line != null && HasBlockedScript(line))
             {
-                while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
-                {
-                    ct.ThrowIfCancellationRequested();
-                    acc.Append(enumerator.Current);
-                    if (acc.Length > 800) break;
-                }
+                Log.Write("translate_retry_script");
+                var again = Generate(sentence, stricter: true, ct);
+                line = again ?? line;
             }
-            finally
-            {
-                enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-            var line = Accept(Clean(acc.ToString()));
+            if (line != null && HasBlockedScript(line))
+                line = Accept(StripBlocked(line));
             return line;
         }
+    }
+
+    string? Generate(string sentence, bool stricter, CancellationToken ct)
+    {
+        using var context = _weights.CreateContext(_params);
+        var executor = new InteractiveExecutor(context);
+        var acc = new StringBuilder();
+        var enumerator = executor.InferAsync(Prompt(sentence, stricter), _infer, ct).GetAsyncEnumerator(ct);
+        try
+        {
+            while (enumerator.MoveNextAsync().AsTask().GetAwaiter().GetResult())
+            {
+                ct.ThrowIfCancellationRequested();
+                acc.Append(enumerator.Current);
+                if (acc.Length > 800) break;
+            }
+        }
+        finally
+        {
+            enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+        return Accept(Clean(acc.ToString()));
     }
 
     public static int Bench(string modelPath)
@@ -83,6 +96,7 @@ internal sealed class QwenTranslator : IDisposable
         var loadS = clock.Elapsed.TotalSeconds;
         Log.Write("bench_model=" + Path.GetFileName(modelPath));
         Log.Write(string.Create(CultureInfo.InvariantCulture, $"load_s={loadS:0.000}"));
+        Log.Write("bench_mem " + MemoryText());
         var times = new List<double>();
         var empty = 0;
         for (int i = 0; i < Sentences.Length; i++)
@@ -107,27 +121,42 @@ internal sealed class QwenTranslator : IDisposable
             : 0.5 * (times[times.Count / 2 - 1] + times[times.Count / 2]);
         double max = times.Count == 0 ? 0 : times[^1];
         Log.Write(string.Create(CultureInfo.InvariantCulture, $"median_s={median:0.000} max_s={max:0.000} empty={empty}"));
+        Log.Write("bench_mem_end " + MemoryText());
         return empty == Sentences.Length ? 1 : 0;
     }
 
-    static string Prompt(string sentence) =>
-        "<|im_start|>system\n" +
-        "You translate English into Korean. Reply with one Korean sentence only. Use Hangul. Do not repeat words.\n" +
-        "<|im_end|>\n" +
-        "<|im_start|>user\n" +
-        "Good morning.\n" +
-        "<|im_end|>\n" +
-        "<|im_start|>assistant\n" +
-        "좋은 아침이에요.\n" +
-        "<|im_end|>\n" +
-        "<|im_start|>user\n" +
-        sentence + "\n" +
-        "<|im_end|>\n" +
-        "<|im_start|>assistant\n";
+    static string MemoryText()
+    {
+        var p = Process.GetCurrentProcess();
+        p.Refresh();
+        return string.Create(CultureInfo.InvariantCulture, $"ws_mb={p.WorkingSet64 / 1048576d:0.0} private_mb={p.PrivateMemorySize64 / 1048576d:0.0}");
+    }
+
+    static string Prompt(string sentence, bool stricter)
+    {
+        var rule = stricter
+            ? "You translate English into Korean. Reply with one Korean sentence only. Use Hangul only. Do not use Hanja, Chinese characters, or Cyrillic. Do not repeat words."
+            : "You translate English into Korean. Reply with one Korean sentence only. Use Hangul only. Do not repeat words.";
+        return "<|im_start|>system\n" +
+            rule + "\n" +
+            "<|im_end|>\n" +
+            "<|im_start|>user\n" +
+            "Good morning.\n" +
+            "<|im_end|>\n" +
+            "<|im_start|>assistant\n" +
+            "<think></think>\n" +
+            "좋은 아침이에요.\n" +
+            "<|im_end|>\n" +
+            "<|im_start|>user\n" +
+            sentence + "\n" +
+            "<|im_end|>\n" +
+            "<|im_start|>assistant\n" +
+            "<think></think>\n";
+    }
 
     static string Clean(string raw)
     {
-        var text = raw.Replace("<|im_end|>", "", StringComparison.Ordinal).Trim();
+        var text = StripThink(raw).Replace("<|im_end|>", "", StringComparison.Ordinal).Trim();
         foreach (var line in text.Split('\r', '\n'))
         {
             var t = line.Trim().Trim('"', '“', '”');
@@ -138,6 +167,38 @@ internal sealed class QwenTranslator : IDisposable
             if (t.Length > 0) return Collapse(t);
         }
         return "";
+    }
+
+    static string StripThink(string text)
+    {
+        while (true)
+        {
+            int start = text.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+            if (start < 0) return text;
+            int end = text.IndexOf("</think>", start, StringComparison.OrdinalIgnoreCase);
+            if (end < 0) return text[..start];
+            text = text[..start] + text[(end + "</think>".Length)..];
+        }
+    }
+
+    static bool HasBlockedScript(string line)
+    {
+        foreach (var c in line)
+            if (IsBlocked(c)) return true;
+        return false;
+    }
+
+    static bool IsBlocked(char c) =>
+        c is >= '\u3400' and <= '\u4DBF'
+        || c is >= '\u4E00' and <= '\u9FFF'
+        || c is >= '\u0400' and <= '\u04FF';
+
+    static string StripBlocked(string line)
+    {
+        var kept = new StringBuilder(line.Length);
+        foreach (var c in line)
+            if (!IsBlocked(c)) kept.Append(c);
+        return Collapse(kept.ToString());
     }
 
     static string? Accept(string line)

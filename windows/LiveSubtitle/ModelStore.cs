@@ -6,7 +6,7 @@ using System.Security.Cryptography;
 
 namespace LiveSubtitle;
 
-internal enum ModelError { Network, Hash }
+internal enum ModelError { Network, Hash, Open }
 
 internal sealed class ModelException : Exception
 {
@@ -14,22 +14,24 @@ internal sealed class ModelException : Exception
     public ModelException(ModelError error) : base(error.ToString()) => Error = error;
 }
 
-internal readonly record struct ModelFile(string FileName, string Url, string Sha256, string LabelKo, string LabelEn);
+internal readonly record struct ModelFile(string FileName, string Url, string Sha256, long Bytes, string LabelKo, string LabelEn);
 
 internal static class ModelCatalog
 {
-    // Hashes are filled after the files are downloaded and checked. A wrong pin fails closed.
+    // A wrong byte size or SHA-256 fails closed.
     internal static readonly ModelFile Speech = new(
         "ggml-base.en.bin",
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
         "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
+        147964211,
         "음성 인식",
         "speech");
 
     internal static readonly ModelFile Translation = new(
-        "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-        "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
-        "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+        2497280256,
         "번역",
         "translation");
 }
@@ -62,28 +64,46 @@ internal static class ModelStore
     {
         if (!spec.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             throw new ModelException(ModelError.Network);
-        if (spec.Sha256.StartsWith("TO_FILL", StringComparison.Ordinal) || spec.Sha256.Length != 64)
+        if (spec.Sha256.StartsWith("TO_FILL", StringComparison.Ordinal) || spec.Sha256.Length != 64 || spec.Bytes <= 0)
             throw new ModelException(ModelError.Hash);
 
         var finalPath = Path.Combine(DirectoryPath(), spec.FileName);
-        if (File.Exists(finalPath) && HashMatches(finalPath, spec.Sha256))
+        if (File.Exists(finalPath) && Matches(finalPath, spec))
             return finalPath;
 
         var partial = finalPath + ".partial";
+        if (File.Exists(partial))
+        {
+            long have = new FileInfo(partial).Length;
+            if (have > spec.Bytes)
+                TryDelete(partial);
+            else if (have == spec.Bytes && Matches(partial, spec))
+            {
+                Replace(partial, finalPath);
+                return finalPath;
+            }
+        }
+
         Exception? last = null;
         for (var attempt = 0; attempt < 2; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                await DownloadAsync(spec.Url, partial, progress, ct).ConfigureAwait(false);
+                await DownloadAsync(spec, partial, progress, ct).ConfigureAwait(false);
+                long got = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+                if (got != spec.Bytes)
+                {
+                    if (got > spec.Bytes) TryDelete(partial);
+                    // Shorter than the pin: keep .partial and Range-resume.
+                    throw new IOException("short");
+                }
                 if (!HashMatches(partial, spec.Sha256))
                 {
                     TryDelete(partial);
                     throw new ModelException(ModelError.Hash);
                 }
-                if (File.Exists(finalPath)) TryDelete(finalPath);
-                File.Move(partial, finalPath);
+                Replace(partial, finalPath);
                 return finalPath;
             }
             catch (ModelException)
@@ -97,17 +117,22 @@ internal static class ModelStore
             catch (Exception ex)
             {
                 last = ex;
-                TryDelete(partial);
+                Log.Write("download_error=" + ex.GetType().Name);
             }
         }
         _ = last;
         throw new ModelException(ModelError.Network);
     }
 
-    static async Task DownloadAsync(string url, string partial, Action<long, long>? progress, CancellationToken ct)
+    static async Task DownloadAsync(ModelFile spec, string partial, Action<long, long>? progress, CancellationToken ct)
     {
         long existing = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        if (existing > spec.Bytes)
+        {
+            TryDelete(partial);
+            existing = 0;
+        }
+        using var req = new HttpRequestMessage(HttpMethod.Get, spec.Url);
         if (existing > 0)
             req.Headers.Range = new RangeHeaderValue(existing, null);
 
@@ -116,9 +141,9 @@ internal static class ModelStore
         {
             TryDelete(partial);
             existing = 0;
-            using var retry = new HttpRequestMessage(HttpMethod.Get, url);
+            using var retry = new HttpRequestMessage(HttpMethod.Get, spec.Url);
             using var resp2 = await Http.SendAsync(retry, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-            await WriteBodyAsync(resp2, partial, 0, truncate: true, progress, ct).ConfigureAwait(false);
+            await WriteBodyAsync(resp2, partial, 0, truncate: true, spec.Bytes, progress, ct).ConfigureAwait(false);
             return;
         }
         if (!resp.IsSuccessStatusCode)
@@ -126,14 +151,20 @@ internal static class ModelStore
 
         var truncate = resp.StatusCode != HttpStatusCode.PartialContent;
         if (truncate) existing = 0;
-        await WriteBodyAsync(resp, partial, existing, truncate, progress, ct).ConfigureAwait(false);
+        await WriteBodyAsync(resp, partial, existing, truncate, spec.Bytes, progress, ct).ConfigureAwait(false);
     }
 
-    static async Task WriteBodyAsync(HttpResponseMessage resp, string partial, long existing, bool truncate, Action<long, long>? progress, CancellationToken ct)
+    static void Replace(string partial, string finalPath)
     {
-        var total = existing;
+        if (File.Exists(finalPath)) TryDelete(finalPath);
+        File.Move(partial, finalPath);
+    }
+
+    static async Task WriteBodyAsync(HttpResponseMessage resp, string partial, long existing, bool truncate, long expectedBytes, Action<long, long>? progress, CancellationToken ct)
+    {
+        var total = expectedBytes;
         if (resp.Content.Headers.ContentLength is long len)
-            total = existing + len;
+            total = Math.Max(expectedBytes, existing + len);
         await using var net = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using var file = new FileStream(partial, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
         if (truncate) file.SetLength(0);
@@ -159,6 +190,13 @@ internal static class ModelStore
     }
 
     public static string Mb(long n) => (n / 1048576d).ToString("0.0", CultureInfo.InvariantCulture) + "MB";
+
+    static bool Matches(string path, ModelFile spec)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length != spec.Bytes) return false;
+        return HashMatches(path, spec.Sha256);
+    }
 
     static bool HashMatches(string path, string expect)
     {

@@ -81,7 +81,9 @@ internal static class PcmConvert
         var mono = ToMono(bytes.AsSpan(0, read), fmt);
         if (rate == 16000) return mono;
         var res = new LinearResampler(rate, 16000);
-        var output = new List<float>(mono.Length * 16000 / rate + 8);
+        long need = (long)mono.Length * 16000L / rate + 8;
+        if (need < 8 || need > int.MaxValue) throw new InvalidDataException("big");
+        var output = new List<float>((int)need);
         res.Process(mono, output);
         return output.ToArray();
     }
